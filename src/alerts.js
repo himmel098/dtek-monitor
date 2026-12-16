@@ -40,12 +40,12 @@ function edits(before, after, status) {
   return shifts
 }
 
-function emergency(outage) {
+function outageEvent(outage) {
   if (!outage?.reported) return null
   const { sub_type: title, start_date, end_date } = outage.data ?? {}
   const kind = [title, outage.data?.type].filter(Boolean).join(" ")
-  if (/стабілізац/iu.test(kind) || !/аварійн|екстрен/iu.test(kind)) return null
-  return [title || outage.data.type, start_date || null, end_date || null]
+  if (/стабілізац/iu.test(kind)) return null
+  return [title || outage.data.type || "Причину не вказано", start_date || null, end_date || null]
 }
 
 export function planAlert(result, previous, now = new Date()) {
@@ -64,11 +64,16 @@ export function planAlert(result, previous, now = new Date()) {
   for (const date of [today, tomorrow]) {
     const old = new Map(baseline?.dates[date] ?? [])
     const next = new Map(old)
-    const lines = []
+    const groupBlocks = []
+    let hasChanges = false
     if (result.flags?.showTableFact && result.flags?.showTableSchedule) {
       for (const group of result.groups) {
+        const heading = `🔢 Черга <b>${html(group.name || group.id)}</b>`
         const daily = group.daily.find((d) => d.date === date)
-        if (daily?.status !== "available" || daily.intervals.some((i) => i.status === "unknown")) continue
+        if (daily?.status !== "available" || daily.intervals.some((i) => i.status === "unknown")) {
+          if (baseline && fresh) groupBlocks.push(`${heading}\n🔴 <b>Чинні відключення:</b> дані недоступні`)
+          continue
+        }
         const after = statuses.map((status) => spans(daily.intervals, status))
         const before = old.get(group.id)
         // A stale but available snapshot can seed missing state, not replace a known baseline.
@@ -79,20 +84,28 @@ export function planAlert(result, previous, now = new Date()) {
         const changes = before
           ? statuses.flatMap((status, i) => edits(visible(before[i], date), current[i], status))
           : date === tomorrow ? ["📢 <b>Опубліковано добовий графік</b>"] : []
-        if (!changes.length) continue
-        lines.push(`🔢 Черга <b>${html(group.name || group.id)}</b>`, ...changes,
-          `🔴 <b>Чинні відключення:</b> ${html(current[0].map(span).join(", ") || "немає")}`)
+        hasChanges ||= changes.length > 0
+        const lines = [heading, ...changes,
+          `🔴 <b>Чинні відключення:</b> ${html(current[0].map(span).join(", ") || "немає")}`]
         if (current[1].length) lines.push(`🟡 <b>Можливі відключення:</b> ${html(current[1].map(span).join(", "))}`)
+        groupBlocks.push(lines.join("\n"))
       }
     }
     dates[date] = [...next]
-    if (lines.length) blocks.push(`📅 <b>${dateLabel.format(new Date(`${date}T00:00:00Z`))}</b>\n${lines.join("\n")}`)
+    if (hasChanges) blocks.push(`📅 <b>${dateLabel.format(new Date(`${date}T00:00:00Z`))}</b>\n${groupBlocks.join("\n\n")}`)
   }
-  const event = emergency(result.currentOutage)
+  const event = outageEvent(result.currentOutage)
   if (baseline && !equal(baseline.event, event)) {
-    blocks.push(event
-      ? `🚨 <b>Аварійна подія:</b> ${[event[0], event[1] && `початок ${event[1]}`, event[2] && `завершення ${event[2]}`].filter(Boolean).map(html).join("; ")}`
-      : "✅ <b>Аварійну подію завершено або знято з повідомлення ДТЕК</b>")
+    if (event) {
+      const kind = [result.currentOutage?.data?.sub_type, result.currentOutage?.data?.type].filter(Boolean).join(" ")
+      const label = /аварійн|екстрен/iu.test(kind) ? "🚨 <b>Аварійна подія:</b>"
+        : /планов|модернізац/iu.test(kind) ? "🛠 <b>Планові роботи:</b>" : "ℹ️ <b>Повідомлення ДТЕК:</b>"
+      blocks.push(`${label} ${[event[0], event[1] && `початок ${event[1]}`, event[2] && `очікуване завершення ${event[2]}`].filter(Boolean).map(html).join("; ")}`)
+    } else {
+      blocks.push(/аварійн|екстрен/iu.test(String(baseline.event?.[0] ?? ""))
+        ? "✅ <b>Аварійну подію завершено або знято з повідомлення ДТЕК</b>"
+        : "✅ <b>Повідомлення про відключення знято з сайту ДТЕК</b>")
+    }
   }
   const message = blocks.length ? [
     `⚡ <b>Зміни графіка ДТЕК</b>\n📍 ${[city, street, house].map(html).join(", ")}`,
