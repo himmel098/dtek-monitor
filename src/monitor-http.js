@@ -1,6 +1,33 @@
 import { pathToFileURL } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
 import { loadConfig } from './config.js'
 import { buildResult, selectName } from './helpers.js'
+
+const RETRYABLE_NETWORK_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN',
+  'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET',
+])
+
+async function requestWithRetry(request, input, init, operation) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await request(input, init())
+    } catch (error) {
+      const code = error?.cause?.code
+      const retryable =
+        (error instanceof TypeError && error.message === 'fetch failed') ||
+        RETRYABLE_NETWORK_CODES.has(code)
+      if (!retryable || attempt >= 1) {
+        throw new Error(
+          `DTEK ${operation} request failed${code ? ` (${code})` : ''}`,
+          { cause: error },
+        )
+      }
+      console.warn(`DTEK ${operation} network request failed; retrying once${code ? ` (${code})` : ''}`)
+      await delay(500)
+    }
+  }
+}
 
 function assignment(html, field) {
   const value = html.match(new RegExp(`(?:^|<script>)\\s*DisconSchedule\\.${field}\\s*=\\s*([^\\r\\n]+)`, 'm'))?.[1]?.split(/<\/script>/i, 1)[0].trim().replace(/;$/, '')
@@ -13,7 +40,12 @@ function meta(html, name) {
 }
 
 export async function collectHttp(config, request = fetch) {
-  const page = await request(config.url, { signal: AbortSignal.timeout(15_000) })
+  const page = await requestWithRetry(
+    request,
+    config.url,
+    () => ({ signal: AbortSignal.timeout(15_000) }),
+    'page',
+  )
   if (!page.ok) throw new Error(`DTEK page HTTP ${page.status}`)
   const html = await page.text()
   let streets, fact, preset
@@ -50,10 +82,15 @@ export async function collectHttp(config, request = fetch) {
   const csrfToken = meta(html, 'csrf-token')
   if (csrfName && csrfToken) data.set(csrfName, csrfToken)
   const cookie = page.headers.getSetCookie().map((value) => value.split(';', 1)[0]).join('; ')
-  const response = await request(endpoint, {
-    method: 'POST', body: data, redirect: 'manual', signal: AbortSignal.timeout(15_000),
-    headers: { referer: config.url, origin: endpoint.origin, 'x-requested-with': 'XMLHttpRequest', ...(cookie && { cookie }) },
-  })
+  const response = await requestWithRetry(
+    request,
+    endpoint,
+    () => ({
+      method: 'POST', body: data, redirect: 'manual', signal: AbortSignal.timeout(15_000),
+      headers: { referer: config.url, origin: endpoint.origin, 'x-requested-with': 'XMLHttpRequest', ...(cookie && { cookie }) },
+    }),
+    'address',
+  )
   if (!response.ok) throw new Error(`DTEK address HTTP ${response.status}`)
   if (!response.headers.get('content-type')?.includes('json')) throw new Error('DTEK address returned non-JSON')
   const result = await response.json()
